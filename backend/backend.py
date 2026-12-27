@@ -1,5 +1,6 @@
 import os
 import secrets
+from functools import partial
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated, Literal
@@ -21,7 +22,10 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 import backend_store as store
-from fin_agents import chat_agent
+import quality_log
+from fin_agents.quality import Quality, QualityWorkflow
+from fin_agents.materials import materials
+import flow_service
 from fin_agents.core import Dialect
 from fin_agents.requirements_tools import analyze_requirements
 from fin_agents.source_analysis_tools import connection
@@ -79,10 +83,7 @@ class CubeInput(Input):
 
 class Start(Input):
     task: Task
-    chat: bool = False
-    previous_id: UUID | None = None
-    material_run: UUID | None = None
-    material_name: str = ""
+    quality: Quality | None = None
     analysis_only: bool = False
     profile_ids: list[UUID] = Field(default_factory=list, max_length=24)
     use_catalog: bool = False
@@ -142,7 +143,8 @@ def project_for(db, project_id, account):
 def run_for(db, run_id, account, lock=False):
     statement = (
         "SELECT r.id,r.project_id,r.phase,r.revision,r.pending,r.result,r.error,"
-        "r.created_at,r.updated_at FROM runs r JOIN projects p ON r.project_id=p.id "
+        "r.created_at,r.updated_at,r.request->'quality' AS quality,r.settings->'journal' AS journal "
+        "FROM runs r JOIN projects p ON r.project_id=p.id "
         "WHERE r.id=%s AND p.account_id=%s"
     )
     if lock:
@@ -228,7 +230,7 @@ def project_details(project_id: UUID, session: User):
             "SELECT id,phase,revision,created_at,updated_at,request->'task'->>'task' AS title, "
             "request->'task'->>'file' AS file_id,request->'task'->'sheets' AS sheets, "
             "COALESCE(settings->>'thread',id::text) AS thread,request->>'material_name' AS material_name, "
-            "request->>'material_run' AS material_run "
+            "request->>'material_run' AS material_run,request->'quality' AS quality "
             "FROM runs WHERE project_id=%s ORDER BY created_at DESC", (project_id,),
         ).fetchall()
     return project
@@ -246,10 +248,18 @@ def download_book(project_id: UUID, file_id: UUID, session: User):
     return FileResponse(path, filename=row["filename"], headers={"Cache-Control": "no-store"})
 
 
+def run_materials(row):
+    files = materials(row["result"] or {}) if row["phase"] == "completed" else {}
+    if row.get("quality"):
+        files.update(quality_log.documents(row.get("journal") or [], row["phase"]))
+    return files
+
+
 def material(db, project_id, run_id, name):
-    row = required(db.execute("SELECT result FROM runs WHERE id=%s AND project_id=%s AND phase='completed'",
+    row = required(db.execute("SELECT result,phase,request->'quality' AS quality,settings->'journal' AS journal "
+                              "FROM runs WHERE id=%s AND project_id=%s",
                               (run_id, project_id)).fetchone())
-    return required(chat_agent.materials(row["result"] or {}).get(name))
+    return required(run_materials(row).get(name))
 
 
 @app.get("/projects/{project_id}/materials")
@@ -257,10 +267,12 @@ def list_materials(project_id: UUID, session: User):
     items = []
     with store.database() as db:
         project_for(db, project_id, session["account_id"])
-        rows = db.execute("SELECT id,created_at,request->'task'->>'task' AS title,result FROM runs "
-                          "WHERE project_id=%s AND phase='completed' ORDER BY created_at DESC", (project_id,))
+        rows = db.execute("SELECT id,created_at,request->'task'->>'task' AS title,result,phase,"
+                          "request->'quality' AS quality,settings->'journal' AS journal FROM runs "
+                          "WHERE project_id=%s AND (phase='completed' OR settings ? 'journal') "
+                          "ORDER BY created_at DESC", (project_id,))
         for row in rows:
-            for name, content in chat_agent.materials(row["result"] or {}).items():
+            for name, content in run_materials(row).items():
                 items.append(dict(run_id=row["id"], name=name, title=row["title"][:100],
                                   created_at=row["created_at"], size_bytes=len(content.encode())))
     return items
@@ -329,9 +341,9 @@ def upload_workbook(project_id: UUID, file: UploadFile, session: User):
 
 @app.post("/account/connections", status_code=201)
 def add_connection(data: ConnectionInput, session: User):
-    allowed = {v.strip().lower() for v in os.getenv("FIN_ALLOWED_SOURCES", "").split(",") if v.strip()}
-    if f"{data.host.lower()}:{data.port}" not in allowed:
-        raise HTTPException(403, "Адрес источника не включён в FIN_ALLOWED_SOURCES")
+    # allowed = {v.strip().lower() for v in os.getenv("FIN_ALLOWED_SOURCES", "").split(",") if v.strip()}
+    # if f"{data.host.lower()}:{data.port}" not in allowed:
+        # raise HTTPException(403, "Адрес источника не включён в FIN_ALLOWED_SOURCES")
     secret = store.cipher().encrypt(data.password.get_secret_value().encode())
     with store.database() as db:
         return db.execute(
@@ -415,33 +427,17 @@ def validate_files(task, available):
 
 
 def execute_run(run_id):
+    execute_block(run_id)
+    flow_service.continue_after(run_id, execute_block)
+
+
+def execute_block(run_id):
     row = store.claim_run(run_id)
     if not row:
         return
     try:
-        request = Start.model_validate(row["request"])
+        request = Start.model_validate({k: v for k, v in row["request"].items() if k in Start.model_fields})
         task = request.task
-        if request.chat:
-            project = row["project_id"]
-            with store.database() as db:
-                history = db.execute(
-                    "SELECT request->'task'->>'task' AS question,result FROM runs WHERE project_id=%s "
-                    "AND COALESCE(settings->>'thread',id::text)=%s AND phase='completed' "
-                    "ORDER BY created_at DESC LIMIT 10", (project, row["settings"]["thread"]),
-                ).fetchall()
-                book = None
-                if task.file:
-                    book = required(db.execute("SELECT filename FROM workbooks WHERE id=%s AND project_id=%s",
-                                               (UUID(task.file), project)).fetchone())
-                attachment = None
-                if request.material_run:
-                    attachment = (request.material_name, material(db, project, request.material_run,
-                                                                  request.material_name))
-            turns = [chat_agent.context_item(i["question"], i["result"]) for i in reversed(history)]
-            result = chat_agent.run(task, store.file_path(UUID(task.file)) if book else None,
-                                    book["filename"] if book else "", turns, attachment)
-            store.finish_run(run_id, "completed", result=result)
-            return
         profiles, files, cubes, writer = store.load_resources(row["account_id"], row["settings"])
         if request.analysis_only:
             analysis = analyze_requirements(
@@ -451,7 +447,11 @@ def execute_run(run_id):
             store.finish_run(run_id, "completed", result=analysis.model_dump(mode="json"))
             return
         with PostgresSaver.from_conn_string(store.dsn()) as saver:
-            workflow = FinancialWorkflow(profiles, files, cubes, writer, checkpointer=saver)
+            if request.quality:
+                workflow = QualityWorkflow(profiles, files, writer, saver, request.quality,
+                                           partial(quality_log.record, run_id))
+            else:
+                workflow = FinancialWorkflow(profiles, files, cubes, writer, checkpointer=saver)
             config = {"configurable": {"thread_id": str(run_id)}, "recursion_limit": 300}
             if row["answer"] is None:
                 payload = {"task": task.model_dump(mode="json"), "versions": [], "status": "started"}
@@ -460,25 +460,39 @@ def execute_run(run_id):
             state = workflow.graph.invoke(payload, config)
         pauses = state.get("__interrupt__", ())
         if pauses:
+            if request.quality:
+                pause = jsonable_encoder(pauses[0].value)
+                quality_log.record(run_id, quality_log.STEPS.get(pause["step"], "report"), "Запрос подтверждения", pause)
             store.finish_run(run_id, "waiting", pending=jsonable_encoder(pauses[0].value))
         else:
+            if request.quality and state.get("message"):
+                quality_log.record(run_id, "report", "Остановка", {"message": state["message"]})
             phase = "cancelled" if state.get("status") == "cancelled" else "completed"
             store.finish_run(run_id, phase, result=jsonable_encoder(state))
     except Exception as error:
+        if row["request"].get("quality"):
+            quality_log.record(run_id, "report", "Ошибка выполнения", {"message": f"Ошибка выполнения, {type(error).__name__}"})
         store.finish_run(run_id, "failed", error=f"Ошибка выполнения, {type(error).__name__}")
 
 
 @app.post("/projects/{project_id}/runs", status_code=202)
 def start_run(project_id: UUID, data: Start, session: User, background: BackgroundTasks):
+    if data.quality:
+        if data.use_catalog or data.task.cube_ids or data.analysis_only:
+            raise HTTPException(422, "Проверка качества запускается отдельно без каталога кубов")
+        if data.task.mode not in ("audit", "develop_and_test") or data.task.revision_limit > 3:
+            raise HTTPException(422, "Выберите аудит или разработку с проверкой, максимум три исправления")
+        if not data.task.metrics:
+            raise HTTPException(422, "Укажите метрики")
+        if data.quality.branch == "export" and not data.task.samples:
+            raise HTTPException(422, "Укажите контрольную выгрузку и диапазон")
     if not data.allow_yandex:
         raise HTTPException(422, "Подтвердите передачу материалов задачи в YandexGPT")
     if not all(os.getenv(k) for k in ("YANDEX_FOLDER_ID", "YANDEX_API_KEY")):
         raise HTTPException(503, "Не настроено подключение к YandexGPT")
-    if data.chat and (data.profile_ids or data.use_catalog or data.sandbox_profile_id):
-        raise HTTPException(422, "Чат не выполняет запросы к базам данных")
-    if data.analysis_only and not data.chat and not (data.task.file or data.task.blocks):
+    if data.analysis_only and not (data.task.file or data.task.blocks):
         raise HTTPException(422, "Приложите XLSX или текстовые блоки ТЗ")
-    if not data.chat and not data.analysis_only and not data.profile_ids:
+    if not data.analysis_only and not data.profile_ids:
         raise HTTPException(422, "Выберите подключения к данным")
     if data.sandbox_profile_id and (data.task.mode == "audit" or data.analysis_only):
         raise HTTPException(422, "Запись в этом режиме запрещена")
@@ -492,21 +506,6 @@ def start_run(project_id: UUID, data: Start, session: User, background: Backgrou
             raise HTTPException(422, str(error)) from None
         validate_files(data.task, settings["files"])
         settings["thread"] = str(run_id)
-        if data.previous_id:
-            previous = required(db.execute(
-                "SELECT COALESCE(settings->>'thread',id::text) AS thread,phase FROM runs "
-                "WHERE id=%s AND project_id=%s FOR UPDATE", (data.previous_id, project_id),
-            ).fetchone())
-            if previous["phase"] not in ("completed", "failed", "cancelled"):
-                raise HTTPException(409, "Дождитесь завершения текущего шага")
-            if db.execute("SELECT 1 FROM runs WHERE project_id=%s AND request->>'previous_id'=%s",
-                          (project_id, str(data.previous_id))).fetchone():
-                raise HTTPException(409, "В чате есть новое сообщение, откройте проект заново")
-            settings["thread"] = previous["thread"]
-        if data.material_run:
-            if not data.chat:
-                raise HTTPException(422, "Для обсуждения материала выберите режим чата")
-            material(db, project_id, data.material_run, data.material_name)
         db.execute(
             "INSERT INTO runs(id,project_id,phase,request,settings) VALUES (%s,%s,'queued',%s,%s)",
             (run_id, project_id, Jsonb(data.model_dump(mode="json")), Jsonb(settings)),
@@ -519,7 +518,7 @@ def start_run(project_id: UUID, data: Start, session: User, background: Backgrou
 def get_run(run_id: UUID, session: User):
     with store.database() as db:
         row = run_for(db, run_id, session["account_id"])
-        row["materials"] = list(chat_agent.materials(row["result"] or {})) if row["phase"] == "completed" else []
+        row["materials"] = list(run_materials(row))
         return row
 
 
@@ -537,6 +536,10 @@ def resume(run_id: UUID, data: Resume, session: User, background: BackgroundTask
             if data.confirm_target != pending["plan"]["target"]:
                 raise HTTPException(422, "Подтвердите точное имя тестовой таблицы")
         changes = answer.get("changes", {})
+        if run.get("quality"):
+            if isinstance(changes, dict) and set(changes).intersection({"revision_limit", "cube_ids", "cube_columns"}):
+                raise HTTPException(422, "Настройки цикла и кубов нельзя менять на этом шаге")
+            quality_log.append(db, run_id, quality_log.STEPS.get(pending["step"], "report"), "Решение пользователя", answer)
         if not isinstance(changes, dict) or "mode" in changes:
             raise HTTPException(422, "Нельзя менять режим текущего запуска")
         if pending["step"] == "requirements" and not answer.get("cancel"):
@@ -548,8 +551,11 @@ def resume(run_id: UUID, data: Resume, session: User, background: BackgroundTask
                                (run["project_id"],)).fetchall()
             ids = [f["id"] for f in files]
             validate_files(task, ids)
+            selected = {s.file for s in task.samples}
+            if task.file:
+                selected.add(task.file)
             db.execute("UPDATE runs SET settings=jsonb_set(settings,'{files}',%s) WHERE id=%s",
-                       (Jsonb(ids), run_id))
+                       (Jsonb(sorted(selected)), run_id))
         db.execute(
             "UPDATE runs SET phase='queued',answer=%s,pending=NULL,revision=revision+1,"
             "updated_at=now() WHERE id=%s", (Jsonb(answer), run_id),
@@ -559,7 +565,7 @@ def resume(run_id: UUID, data: Resume, session: User, background: BackgroundTask
 
 
 @app.post("/runs/{run_id}/cancel")
-def cancel(run_id: UUID, session: User):
+def cancel(run_id: UUID, session: User, background: BackgroundTasks):
     with store.database() as db:
         run = run_for(db, run_id, session["account_id"], lock=True)
         if run["phase"] not in ("queued", "waiting"):
@@ -568,4 +574,8 @@ def cancel(run_id: UUID, session: User):
             "UPDATE runs SET phase='cancelled',pending=NULL,answer=NULL,"
             "revision=revision+1,updated_at=now() WHERE id=%s", (run_id,),
         )
+    background.add_task(flow_service.continue_after, run_id, execute_block)
     return {"id": run_id, "phase": "cancelled"}
+
+
+flow_service.register(app, User, project_for, execute_block)

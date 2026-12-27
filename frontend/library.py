@@ -30,49 +30,18 @@ async def library(workspace):
         return
     project["files"] = latest["files"]
 
-    def attach(book=None, material=None):
-        if not workspace.editor:
-            ui.notify("Дождитесь ответа агента или откройте новый чат")
-            return
-        editor = workspace.editor
-        if book:
-            editor.select_book(book["id"])
-        if material:
-            editor.attach_material(material)
-        dialog.close()
-        editor.text.run_method("focus")
-
-    with ui.dialog() as dialog, ui.card().style("width:660px;max-height:85vh;overflow:auto"):
-        with ui.row().classes("w-full items-center"):
-            ui.label("Файлы проекта").classes("brand")
-            ui.space()
-            ui.button(icon="close", on_click=dialog.close).props("round flat")
-        ui.label(project["name"]).classes("muted")
-        ui.label("ЗАГРУЖЕННЫЕ КНИГИ").classes("mini")
-        if not project["files"]:
-            ui.label("Пока нет книг").classes("muted")
-        for book in project["files"]:
-            with ui.column().classes("gap-1 w-full"):
-                ui.label(book["filename"]).classes("break-all font-medium")
-                ui.label(f'{book["created_at"][:16].replace("T", " ")} UTC · {book["size_bytes"]/1024:.1f} КБ · '
-                         f'листов: {len(book["sheets"])}').classes("muted text-xs")
-                with ui.row():
-                    ui.button("Прикрепить", icon="attach_file", on_click=partial(attach, book)).props("flat dense")
-                    path = prefix + "/files/" + book["id"]
-                    ui.button("Скачать", icon="download",
-                              on_click=partial(download, workspace.api, path, book["filename"])).props("flat dense")
+    with ui.dialog() as dialog, ui.card().style("width:760px"):
+        ui.label("Материалы проекта").classes("brand")
+        for file in project["files"]:
+            path = prefix + "/files/" + file["id"]
+            ui.button(file["filename"], icon="download",
+                      on_click=partial(download, workspace.api, path, file["filename"])).props("flat")
         ui.separator()
-        ui.label("МАТЕРИАЛЫ АГЕНТА").classes("mini")
-        if not items:
-            ui.label("Материалы появятся после завершения задачи").classes("muted")
-        last = None
         for item in items:
-            if item["run_id"] != last:
-                last = item["run_id"]
-                ui.label(item["title"]).classes("font-medium break-words")
-                ui.label(item["created_at"][:16].replace("T", " ") + " UTC").classes("muted text-xs")
-            with ui.row().classes("items-center w-full"):
-                document_link(workspace.api, project["id"], last, item["name"])
-                ui.space()
-                ui.button("Обсудить", on_click=partial(attach, None, item)).props("flat dense")
+            with ui.row().classes("items-center"):
+                ui.label(item["title"]).classes("muted")
+                document_link(workspace.api, project["id"], item["run_id"], item["name"])
+        if not items and not project["files"]:
+            ui.label("Добавьте первый файл в настройках блока")
+        ui.button("Закрыть", on_click=dialog.close).props("flat")
     dialog.open()

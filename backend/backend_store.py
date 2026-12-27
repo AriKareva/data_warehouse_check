@@ -81,6 +81,25 @@ CREATE TABLE IF NOT EXISTS runs (
     updated_at timestamptz NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS runs_by_project ON runs(project_id, created_at DESC);
+CREATE TABLE IF NOT EXISTS flow_pages (
+    id uuid PRIMARY KEY,
+    project_id uuid NOT NULL REFERENCES projects ON DELETE CASCADE,
+    body jsonb NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS flow_batches (
+    id uuid PRIMARY KEY,
+    page_id uuid NOT NULL REFERENCES flow_pages,
+    flow_id uuid NOT NULL,
+    snapshot jsonb NOT NULL,
+    outputs jsonb NOT NULL DEFAULT '{}',
+    current_node uuid,
+    current_run uuid REFERENCES runs,
+    finished boolean NOT NULL DEFAULT false,
+    created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS active_flow ON flow_batches(page_id,flow_id) WHERE NOT finished;
+CREATE INDEX IF NOT EXISTS flow_history ON flow_batches(page_id,flow_id,created_at DESC);
 CREATE INDEX IF NOT EXISTS files_by_project ON workbooks(project_id);
 CREATE INDEX IF NOT EXISTS sessions_by_expiry ON sessions(expires_at);
 """

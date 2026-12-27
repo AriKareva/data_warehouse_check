@@ -8,6 +8,8 @@ from theme import area, field, select
 
 
 STEPS = {
+    "input_questions": "Вопросы из входного ТЗ",
+    "business_key": "Выберите ключ сверки",
     "requirements": "Проверьте требования к витрине",
     "sources": "Уточните расположение исходных витрин",
     "clarify_sql": "Уточните правила расчёта",
@@ -99,41 +101,6 @@ def differences(rows):
              f'Ожидалось {row["expected"]}, получено {row["actual"]}')
 
 
-def answer_message(data):
-    if data.get("reply"):
-        line(data["reply"])
-        return
-    if data.get("scenario"):
-        requirements_message(data)
-        return
-    report = data.get("report") or {}
-    target = data.get("target")
-    if report:
-        rows = report.get("differences", [])
-        count = sum(report.get("counts", {}).values()) or len(rows)
-        if count:
-            line(f"При сверке обнаружены расхождения: {count}.")
-        elif report.get("unverified") or not report.get("passed"):
-            line("Проверка завершена не полностью. Подтвердить совпадение всех данных пока нельзя.")
-        else:
-            line("Данные совпали по всем выполненным проверкам.")
-        if target:
-            line("Проверяемая витрина: " + target)
-        line(f'Пройдено проверок: {len(report.get("passed", []))}.')
-        differences(rows[:3])
-        if count > 3:
-            line("В сообщении показаны первые примеры. Остальные доступные примеры есть в деталях сверки.")
-        section("Не удалось проверить", report.get("unverified"))
-        diagnosis = (data.get("diagnosis") or {}).get("result") or {}
-        findings(diagnosis.get("findings", []))
-    elif data.get("status") == "planned":
-        line("Я подготовил SQL. Таблица не создана, для записи нужен профиль тестовой среды.")
-    elif data.get("status") == "built":
-        line("Создана тестовая витрина: " + (target or "fin_sandbox"))
-    elif not data.get("message"):
-        line("Задача завершена без отчёта о сверке.")
-    if data.get("status") != "planned":
-        line(data.get("message"))
 
 
 def show_sql(title, sql):
@@ -285,6 +252,8 @@ def review(event, files, resume):
     step_details(event)
     extra = None
     columns = {}
+    if step == "business_key":
+        key_fields = select("Поля ключа", event["columns"], [], multiple=True)
     if step == "requirements":
         with ui.expansion("Проверить и изменить параметры ТЗ", icon="tune",
                           value=bool(event.get("questions"))):
@@ -317,6 +286,10 @@ def review(event, files, resume):
     @action
     async def submit(choice):
         answer = {"approve": choice == "yes"}
+        if step == "business_key":
+            if not key_fields.value:
+                raise ApiError("Выберите поля ключа")
+            answer["keys"] = key_fields.value
         target = None
         if extra is not None:
             changes = as_dict(extra.value)

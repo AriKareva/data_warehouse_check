@@ -25,16 +25,6 @@ def theme():
     .railbtn .q-btn__content {justify-content:flex-start;flex-wrap:nowrap;min-width:0}
     .railbtn .block {overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
     .active {background:#242e32;color:#9ee3d2}
-    .centercol {width:min(790px,93vw);max-width:100%;margin:auto;gap:20px}
-    .welcome {font-size:clamp(26px,4vw,37px);font-weight:550;letter-spacing:-1.1px}
-    .composer {background:#20252d;border:1px solid #3a424e;border-radius:22px;
-        padding:14px 17px;gap:8px;box-shadow:0 12px 40px #0002}
-    .composer:focus-within {border-color:#619889}
-    .composer textarea {font-size:16px;line-height:1.55;max-height:24vh;overflow:auto!important}
-    .quick {border:1px solid #333a46;color:#c5cedc;border-radius:14px}
-    .quick:hover {border-color:#72968e}
-    .bubble {align-self:flex-end;background:#28343a;padding:13px 18px;border-radius:18px 18px 4px 18px;
-        white-space:pre-wrap;max-width:88%;overflow-wrap:anywhere}
     .raw {white-space:pre-wrap;overflow-wrap:anywhere;width:100%;font:13px/1.65 monospace;
         background:#11151b;color:#c7dedb;padding:14px;border-radius:11px;max-height:55vh;overflow:auto}
     .q-expansion-item {width:100%;min-width:0}

@@ -42,28 +42,28 @@ class Connections:
                     ui.button(icon="network_check", on_click=partial(self.check, item)).props("flat round").tooltip("Проверить подключение")
             ui.button("Добавить подключение", icon="add", on_click=self.add).props("unelevated")
             ui.separator()
-            ui.label("Каталог кубов Luxms BI").classes("font-medium")
-            options = self.options("catalog", "data")
-            if options:
-                data = self.catalog
-                profile = select("Подключение", options, data.get("profile_id"))
-                table = field("Схема и таблица", data.get("table_name", ""))
-                uid = field("Колонка ID куба", data.get("id_column", ""))
-                sql = field("Колонка SQL", data.get("sql_column", ""))
-                alias = field("Колонка профиля, необязательно", data.get("profile_column", ""))
+            # ui.label("Каталог кубов Luxms BI").classes("font-medium")
+            # options = self.options("catalog", "data")
+            # if options:
+            #     data = self.catalog
+            #     profile = select("Подключение", options, data.get("profile_id"))
+            #     table = field("Схема и таблица", data.get("table_name", ""))
+            #     uid = field("Колонка ID куба", data.get("id_column", ""))
+            #     sql = field("Колонка SQL", data.get("sql_column", ""))
+            #     alias = field("Колонка профиля, необязательно", data.get("profile_column", ""))
 
-                @action
-                async def save():
-                    payload = dict(profile_id=profile.value, table_name=table.value.strip(),
-                                   id_column=uid.value.strip(), sql_column=sql.value.strip(),
-                                   profile_column=alias.value.strip() or None)
-                    self.catalog = await self.api.request("/account/cubes", "PUT", payload)
-                    ui.notify("Каталог сохранён")
-                    self.dialog.close()
+            #     @action
+            #     async def save():
+            #         payload = dict(profile_id=profile.value, table_name=table.value.strip(),
+            #                        id_column=uid.value.strip(), sql_column=sql.value.strip(),
+            #                        profile_column=alias.value.strip() or None)
+            #         self.catalog = await self.api.request("/account/cubes", "PUT", payload)
+            #         ui.notify("Каталог сохранён")
+            #         self.dialog.close()
 
-                ui.button("Сохранить каталог", on_click=save).props("outline")
-            else:
-                ui.label("Сначала добавьте подключение для чтения или каталога").classes("muted")
+            #     ui.button("Сохранить каталог", on_click=save).props("outline")
+            # else:
+            #     ui.label("Сначала добавьте подключение для чтения или каталога").classes("muted")
         self.dialog.open()
 
     @action
